@@ -123,9 +123,11 @@ Every command has comment-based help, so `Get-Help New-PCloudAccount -Full` show
 | `New-PCloudAccountPropertyOperation -Set @{} -Remove @()` | Builds those platform property operations for `-Operation` |
 | `Remove-PCloudAccount` | `DELETE /Accounts/{id}` |
 | `Get-PCloudAccountPassword -Reason … [-TicketId] [-AsPlainText]` | `POST /Accounts/{id}/Password/Retrieve` |
-| `Invoke-PCloudAccountChange [-ChangeEntireGroup]` | `POST /Accounts/{id}/Change` |
+| `Invoke-PCloudAccountChange [-ChangeEntireGroup]` | `POST /Accounts/{id}/Change`: the CPM generates the new password |
+| `Invoke-PCloudAccountChange -NewPassword <SecureString>` | `POST /Accounts/{id}/SetNextPassword` with `ChangeImmediately`: the CPM changes the target, and the Vault, to your password now |
+| `Invoke-PCloudAccountChange -NewPassword <SecureString> -VaultOnly [-ChangeEntireGroup]` | `POST /Accounts/{id}/Password/Update`: the Vault copy only; the target is not changed |
 | `Invoke-PCloudAccountVerify` | `POST /Accounts/{id}/Verify` |
-| `Invoke-PCloudAccountReconcile` | `POST /Accounts/{id}/Reconcile` |
+| `Invoke-PCloudAccountReconcile` | `POST /Accounts/{id}/Reconcile`. Takes no password: the CPM always generates it |
 | `Set-PCloudAccountNextPassword [-ChangeImmediately]` | `POST /Accounts/{id}/SetNextPassword` |
 | `Set-PCloudAccountPasswordInVault` | `POST /Accounts/{id}/Password/Update` |
 | `Invoke-PCloudAccountCheckIn` | `POST /Accounts/{id}/CheckIn` |
@@ -259,7 +261,7 @@ So `.\Export-AccountInventory.ps1` on its own is enough. Pass the parameters to 
 |---|---|
 | `Import-AccountsFromCsv.ps1` | Bulk onboarding from CSV, with `-SkipExisting` and a results CSV |
 | `Export-AccountInventory.ps1` | Account inventory with CPM status and last change/verify/reconcile times (`-FailedOnly`) |
-| `Invoke-BulkCredentialAction.ps1` | Change, verify or reconcile many accounts by safe, search, IDs or failures only |
+| `Invoke-BulkCredentialAction.ps1` | Change, verify or reconcile many accounts by safe, search, IDs, a CSV or failures only. Change can use a password you choose (`-ChangeMode Specified` or `VaultOnly`; see [Choosing the new password](#choosing-the-new-password)) |
 | `Get-AccountPassword.ps1` | Audited retrieval by ID or by safe + user + address, copied to the clipboard and cleared after 30 seconds |
 | `Export-SafeMembersReport.ps1` | Every safe's members and each permission as columns |
 | `Grant-SafeAccess.ps1` | Add, update or revoke a member across many safes with a preset |
@@ -334,11 +336,35 @@ In member CSVs, any permission name can be a column (`retrieveAccounts`, `viewAu
 | `LinkAccount` | `-AccountId` (or lookup) `-LinkType` plus `-LinkedAccountId`, or `-LinkedSafe -LinkedName [-LinkedFolder]` | `accounts-link.csv` | From the menu: choose the account, pick the link type from the ones its platform offers (logon, enable, reconcile... with their index), then find the linked account by ID, by searching a safe, or with N to type the safe and object name. `-LinkType` takes a name such as `LogonAccount` or `ReconcileAccount`, or the index number. |
 | `UnlinkAccount` | `-AccountId` (or lookup) `-LinkType` | `accounts-unlink.csv` | Removes that linked account from the account. |
 | `DeleteAccount` | `-AccountId` or lookup | `accounts-ids.csv` | Type `DELETE` to confirm. |
-| `ChangeCredential`, `VerifyCredential`, `ReconcileCredential` | `-AccountId` or lookup | `accounts-ids.csv` | Marks the accounts for the CPM. |
+| `ChangeCredential` | `-AccountId` or lookup, `[-ChangeMode Generated\|Specified\|VaultOnly] [-NewPassword <SecureString>]` | `accounts-change.csv` | Changes the password: CPM-generated (the default), one you specify, or in the Vault only. See [Choosing the new password](#choosing-the-new-password). |
+| `VerifyCredential`, `ReconcileCredential` | `-AccountId` or lookup | `accounts-ids.csv` | Marks the accounts for the CPM. Reconcile always uses a CPM-generated password: the API does not accept one. |
 | `RetrievePassword` | `-AccountId` or lookup, `-Reason` (asked if missing), `-TicketingSystemName -TicketId` | none | Runs `Get-AccountPassword.ps1`: audited, clipboard cleared automatically. One account at a time; bulk retrieval is deliberately not offered. |
 | `AccountDependents` | optional `-AccountId` | see below | Opens the account dependents submenu (Manage-AccountDependents.ps1). |
 
 Accounts can be given by ID or found by safe plus user name (plus address when the user name isn't unique). **From the menu, type an account ID or any keywords**: user name, address, account name, safe or platform, in any order, with partial words allowed (for example `admin 10.0.0` or `svc sql prod`). Every keyword has to appear in one of those fields. The search covers every safe you can see. Enter S to limit it to one safe first. One match asks you to confirm it, and several give you a list to pick from. `-Search` on GetAccounts works the same way.
+
+#### Choosing the new password
+
+`ChangeCredential` (and `Invoke-BulkCredentialAction.ps1 -Action Change`) has three modes:
+
+| `-ChangeMode` | What happens | API |
+|---|---|---|
+| `Generated` (default) | The CPM generates a password per the platform policy and changes it on the target and in the Vault. | `POST /Accounts/{id}/Change` |
+| `Specified` | The CPM changes the password on the target, and in the Vault, to the one you give, right away. | `POST /Accounts/{id}/SetNextPassword` (`ChangeImmediately: true`) |
+| `VaultOnly` | Only the Vault copy is updated to the password you give. The target is not touched, so use it when the password was already changed on the target some other way. | `POST /Accounts/{id}/Password/Update` |
+
+- **From the menu**, pick ChangeCredential, choose the account, then choose the mode. For Specified and Vault only, the new password is asked twice with a masked prompt and the two entries are compared without turning them into plain text. You confirm before anything is sent.
+- **One account from the command line**: `-ChangeMode Specified` (or `VaultOnly`) with `-NewPassword <SecureString>`, or leave out `-NewPassword` to be asked. `-NewPassword` on its own means Specified.
+- **CSV**: never asks for passwords. Put each row's password in a `Secret` column (`Password` also works). It becomes a SecureString as it is read, the plain text is cleared, and it is disposed when its row is done. An optional `ChangeMode` column sets the mode per row, overriding `-ChangeMode` (or the menu's choice). With no mode, a row with a Secret uses Specified and a row without one uses Generated. A row set to Specified or VaultOnly with no Secret fails, and the results say why. Delete the CSV securely afterwards; the script reminds you.
+- `Invoke-BulkCredentialAction.ps1` never sets the same password on several accounts: `-NewPassword` works only when one account is selected. For many accounts, use `-CsvPath` with `AccountId`, `Secret` and optional `ChangeMode` columns.
+- **Reconcile cannot take a password.** The Reconcile API has no password field (psPAS, the community module, sends none either), so the CPM always generates the new password with the reconcile account. To set a password you choose, use Specified (the CPM logs on with the account's own current password) or, if it has already been changed on the target, VaultOnly. Passing `-NewPassword` with ReconcileCredential stops with this explanation, and a Secret column in a reconcile CSV is ignored and cleared.
+
+```powershell
+.\Manage-Accounts.ps1 -Action ChangeCredential -AccountId 12_34 -ChangeMode Specified   # asks twice, masked
+.\Manage-Accounts.ps1 -Action ChangeCredential -AccountId 12_34 -ChangeMode VaultOnly -NewPassword (Read-Host 'New password' -AsSecureString)
+.\Manage-Accounts.ps1 -Action ChangeCredential -CsvPath .\samples\accounts-change.csv -WhatIf
+.\Invoke-BulkCredentialAction.ps1 -Action Change -CsvPath .\my-changes.csv
+```
 
 ### Account dependents (`Manage-AccountDependents.ps1`)
 
