@@ -310,20 +310,71 @@ function Invoke-PCloudAccountCredentialAction {
 function Invoke-PCloudAccountChange {
     <#
     .SYNOPSIS
-        Marks the account for an immediate CPM password change (POST /API/Accounts/{id}/Change).
+        Changes an account's password: CPM-generated (the default), a password you specify, or in the Vault only.
+    .DESCRIPTION
+        Three ways to change the password:
+          (default)                  The CPM generates a new password per the platform policy and changes it
+                                     on the target and in the Vault (POST /API/Accounts/{id}/Change).
+          -NewPassword               The CPM changes the password on the target, and in the Vault, to the value
+                                     you give, right away (POST /API/Accounts/{id}/SetNextPassword with
+                                     ChangeImmediately = true).
+          -NewPassword -VaultOnly    Only the Vault copy is updated; the target is not touched. Use it when the
+                                     password was already changed on the target by other means
+                                     (POST /API/Accounts/{id}/Password/Update).
+        The password is taken as a SecureString and only turned into text for the request body.
+    .PARAMETER NewPassword
+        The new password, as a SecureString.
+    .PARAMETER VaultOnly
+        With -NewPassword: update the Vault only, without changing the password on the target.
     .PARAMETER ChangeEntireGroup
-        For accounts in an account group, change every member.
+        For accounts in an account group, change every member. Not available with -NewPassword alone,
+        because SetNextPassword has no group option.
+    .EXAMPLE
+        Invoke-PCloudAccountChange -Id 12_34
+    .EXAMPLE
+        Invoke-PCloudAccountChange -Id 12_34 -NewPassword (Read-Host 'New password' -AsSecureString)
+    .EXAMPLE
+        Invoke-PCloudAccountChange -Id 12_34 -NewPassword $pw -VaultOnly
     #>
-    [CmdletBinding(SupportsShouldProcess = $true)]
+    [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'Generated')]
     param(
         [Parameter(Mandatory = $true, ValueFromPipelineByPropertyName = $true)][Alias('AccountId')][string]$Id,
+        [Parameter(Mandatory = $true, ParameterSetName = 'Password')][System.Security.SecureString]$NewPassword,
+        [Parameter(ParameterSetName = 'Password')][switch]$VaultOnly,
         [switch]$ChangeEntireGroup
     )
     process {
-        if ($PSCmdlet.ShouldProcess("account $Id", 'CPM change')) {
-            $body = @{}
-            if ($ChangeEntireGroup) { $body['ChangeEntireGroup'] = $true }
-            Invoke-PCloudAccountCredentialAction -Id $Id -Action Change -Body $body
+        $mode = 'Generated'
+        if ($PSCmdlet.ParameterSetName -eq 'Password') {
+            $mode = 'Specified'
+            if ($VaultOnly) { $mode = 'VaultOnly' }
+        }
+        if ($mode -eq 'Specified' -and $ChangeEntireGroup) {
+            throw '-ChangeEntireGroup cannot be used with a specified password unless -VaultOnly is also given (SetNextPassword has no group option).'
+        }
+        switch ($mode) {
+            'Specified' {
+                if ($NewPassword.Length -eq 0) { throw 'The new password is empty.' }
+                if ($PSCmdlet.ShouldProcess("account $Id", 'CPM change to a specified password')) {
+                    Set-PCloudAccountNextPassword -Id $Id -NewCredentials $NewPassword -ChangeImmediately -Confirm:$false
+                    [pscustomobject]@{ AccountId = $Id; Action = 'Change'; Mode = 'Specified'; Submitted = (Get-Date) }
+                }
+            }
+            'VaultOnly' {
+                if ($NewPassword.Length -eq 0) { throw 'The new password is empty.' }
+                if ($PSCmdlet.ShouldProcess("account $Id", 'Change the password in the Vault only')) {
+                    Set-PCloudAccountPasswordInVault -Id $Id -NewCredentials $NewPassword -ChangeEntireGroup:$ChangeEntireGroup -Confirm:$false
+                    [pscustomobject]@{ AccountId = $Id; Action = 'Change'; Mode = 'VaultOnly'; Submitted = (Get-Date) }
+                }
+            }
+            default {
+                if ($PSCmdlet.ShouldProcess("account $Id", 'CPM change')) {
+                    $body = @{}
+                    if ($ChangeEntireGroup) { $body['ChangeEntireGroup'] = $true }
+                    $r = Invoke-PCloudAccountCredentialAction -Id $Id -Action Change -Body $body
+                    $r | Add-Member -NotePropertyName Mode -NotePropertyValue 'Generated' -PassThru
+                }
+            }
         }
     }
 }
@@ -348,6 +399,10 @@ function Invoke-PCloudAccountReconcile {
     <#
     .SYNOPSIS
         Marks the account for CPM reconciliation using its reconcile account (POST /API/Accounts/{id}/Reconcile).
+    .NOTES
+        The Reconcile endpoint takes no password: the CPM always generates the new password per the platform
+        policy. To choose the password, use Invoke-PCloudAccountChange -NewPassword (CPM sets it on the target)
+        or -NewPassword -VaultOnly (Vault copy only).
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(

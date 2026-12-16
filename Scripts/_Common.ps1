@@ -237,3 +237,41 @@ function Read-Host {
         Start-Sleep -Milliseconds 100
     }
 }
+
+function Test-PCloudSecureStringEqual {
+    # Compares two SecureStrings without creating managed strings: both are read from unmanaged BSTRs,
+    # which are zeroed and freed afterwards.
+    param([System.Security.SecureString]$A, [System.Security.SecureString]$B)
+    if ($null -eq $A -or $null -eq $B) { return $false }
+    if ($A.Length -ne $B.Length) { return $false }
+    $pa = [IntPtr]::Zero
+    $pb = [IntPtr]::Zero
+    try {
+        $pa = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($A)
+        $pb = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($B)
+        $diff = 0
+        for ($i = 0; $i -lt $A.Length; $i++) {
+            $diff = $diff -bor ([Runtime.InteropServices.Marshal]::ReadInt16($pa, $i * 2) -bxor [Runtime.InteropServices.Marshal]::ReadInt16($pb, $i * 2))
+        }
+        return ($diff -eq 0)
+    } finally {
+        if ($pa -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pa) }
+        if ($pb -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pb) }
+    }
+}
+
+function Read-PCloudNewPassword {
+    # Masked prompt for a new password, asked twice. Returns a read-only SecureString, or $null when the
+    # first entry is left empty (go back). Only for interactive single-account actions; CSV runs never prompt.
+    param([string]$Label)
+    while ($true) {
+        $p1 = Read-Host -AsSecureString -Prompt ('New password for {0} (masked; press Enter to go back)' -f $Label)
+        if ($null -eq $p1 -or $p1.Length -eq 0) { if ($p1) { $p1.Dispose() }; return $null }
+        $p2 = Read-Host -AsSecureString -Prompt 'Type it again to confirm'
+        $same = Test-PCloudSecureStringEqual -A $p1 -B $p2
+        if ($p2) { $p2.Dispose() }
+        if ($same) { $p1.MakeReadOnly(); return $p1 }
+        $p1.Dispose()
+        Write-Host '  The two entries do not match. Try again.' -ForegroundColor Red
+    }
+}

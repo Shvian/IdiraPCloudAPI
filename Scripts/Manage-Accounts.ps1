@@ -38,10 +38,24 @@
       UnlinkAccount        Remove a linked account. CSV columns: AccountId (or lookup), LinkType.
       DeleteAccount        Delete accounts. You type DELETE to confirm (or pass -Force). Supports -WhatIf.
                            CSV columns: as GetAccountDetails.
-      ChangeCredential     Mark accounts for an immediate CPM password change.
+      ChangeCredential     Change account passwords. -ChangeMode chooses how:
+                             Generated  The CPM generates the password per the platform policy (the default).
+                             Specified  The CPM changes the target, and the Vault, to the password you give,
+                                        right away (SetNextPassword with ChangeImmediately).
+                             VaultOnly  Only the Vault copy is updated to the password you give; the target
+                                        is not changed (use it when the target was changed by other means).
+                           Single account: -NewPassword <SecureString>, or a masked prompt (asked twice) when
+                           Specified or VaultOnly has no -NewPassword. From the menu you pick the mode.
+                           CSV: never asks for passwords. A Secret column (Password also works) holds each
+                           row's password; it becomes a SecureString as it is read and the plain text is
+                           cleared. An optional ChangeMode column sets the mode per row. With no mode, a row
+                           with a Secret uses Specified and a row without one uses Generated. A row that needs
+                           a password but has none fails, and the results say so.
       VerifyCredential     Mark accounts for CPM verification.
-      ReconcileCredential  Mark accounts for CPM reconciliation.
-                           CSV columns for the three credential actions: as GetAccountDetails.
+      ReconcileCredential  Mark accounts for CPM reconciliation. The Reconcile API takes no password, so the
+                           CPM always generates it. To choose the password, use ChangeCredential.
+                           CSV columns for the credential actions: as GetAccountDetails (plus ChangeMode and
+                           Secret for ChangeCredential).
       RetrievePassword     Retrieves one password with a reason (audited) and puts it on the clipboard,
                            cleared automatically. Uses Get-AccountPassword.ps1. Single account only:
                            bulk password retrieval is deliberately not offered.
@@ -73,6 +87,13 @@
     .\Manage-Accounts.ps1 -Action LinkAccount -CsvPath .\samples\accounts-link.csv -WhatIf
 .EXAMPLE
     .\Manage-Accounts.ps1 -Action ReconcileCredential -SafeName 'Win-Servers' -UserName 'Administrator' -Address 'srv01'
+.EXAMPLE
+    .\Manage-Accounts.ps1 -Action ChangeCredential -AccountId 12_34 -ChangeMode Specified
+    # asks for the new password twice (masked); the CPM sets it on the target now
+.EXAMPLE
+    .\Manage-Accounts.ps1 -Action ChangeCredential -AccountId 12_34 -ChangeMode VaultOnly -NewPassword $pw
+.EXAMPLE
+    .\Manage-Accounts.ps1 -Action ChangeCredential -CsvPath .\samples\accounts-change.csv -WhatIf
 .EXAMPLE
     .\Manage-Accounts.ps1 -Action RetrievePassword -AccountId 12_34 -Reason 'CHG0012345'
 #>
@@ -118,6 +139,13 @@ param(
     [string]$LinkedName,
     [string]$LinkedFolder = 'Root',
 
+    # ChangeCredential. ChangeMode: Generated (CPM generates, the default), Specified (CPM sets the password
+    # you give on the target now) or VaultOnly (Vault copy only). NewPassword is for a single account.
+    # Validated below rather than with [ValidateSet()] because the menu loop reassigns it.
+    [ArgumentCompleter({ param($c, $p, $w) 'Generated', 'Specified', 'VaultOnly' | Where-Object { $_ -like "$w*" } })]
+    [string]$ChangeMode,
+    [System.Security.SecureString]$NewPassword,
+
     # RetrievePassword
     [string]$Reason,
     [string]$TicketingSystemName,
@@ -149,9 +177,9 @@ $actionHelp = @{
     LinkAccount         = 'link a logon, enable or reconcile account'
     UnlinkAccount       = 'remove a linked account'
     DeleteAccount       = 'delete an account'
-    ChangeCredential    = 'CPM change now'
+    ChangeCredential    = 'change the password: CPM-generated, one you specify, or in the Vault only'
     VerifyCredential    = 'CPM verify'
-    ReconcileCredential = 'CPM reconcile'
+    ReconcileCredential = 'CPM reconcile (the CPM always generates the password)'
     RetrievePassword    = 'copy one password to the clipboard (audited, cleared automatically)'
 }
 $readActions = @('GetAccounts', 'GetAccountDetails')
@@ -161,6 +189,11 @@ if ($Action) {
     $Action = $m[0]
 }
 if ($AutomaticManagement) { $null = ConvertTo-OptionalBool $AutomaticManagement 'AutomaticManagement' }
+if ($ChangeMode) {
+    $cm = @('Generated', 'Specified', 'VaultOnly') | Where-Object { $_ -eq $ChangeMode }
+    if (-not $cm) { throw '-ChangeMode must be one of: Generated, Specified, VaultOnly' }
+    $ChangeMode = @($cm)[0]
+}
 
 $PSBoundParameters_Main = $PSBoundParameters
 $ScriptCmdlet = $PSCmdlet
@@ -345,6 +378,73 @@ function Read-Secret {
     return $s
 }
 
+function Resolve-ChangeMode {
+    # The change mode for one work item: its ChangeMode (CSV column or -ChangeMode), or, when none is set,
+    # Specified for a row with a password and Generated for one without.
+    param($Spec)
+    $m = [string]$Spec.ChangeMode
+    if (-not $m) { if ($Spec.Secret) { return 'Specified' } else { return 'Generated' } }
+    $hit = @('Generated', 'Specified', 'VaultOnly') | Where-Object { $_ -eq $m.Trim() }
+    if (-not $hit) { throw ("ChangeMode '{0}' is not valid. Use Generated, Specified or VaultOnly." -f $m) }
+    return @($hit)[0]
+}
+
+function Invoke-ChangeCredential {
+    # Runs ChangeCredential for one account and returns the result message. Never prompts: a password the
+    # mode needs comes from the spec (the CSV Secret column, -NewPassword, or the menu's masked prompt).
+    param([string]$Id, $Spec)
+    $mode = Resolve-ChangeMode -Spec $Spec
+    if ($mode -ne 'Generated' -and -not $Spec.Secret) {
+        if ($CsvPath) { throw ('ChangeMode {0} needs a password, and this row has none in the Secret column.' -f $mode) }
+        throw ('ChangeMode {0} needs a password: pass -NewPassword, or run without it to be asked.' -f $mode)
+    }
+    switch ($mode) {
+        'Specified' {
+            Invoke-PCloudAccountChange -Id $Id -NewPassword $Spec.Secret -Confirm:$false | Out-Null
+            return 'Marked for change to the specified password (CPM sets it on the target now)'
+        }
+        'VaultOnly' {
+            Invoke-PCloudAccountChange -Id $Id -NewPassword $Spec.Secret -VaultOnly -Confirm:$false | Out-Null
+            return 'Password updated in the Vault only (target not changed)'
+        }
+        default {
+            Invoke-PCloudAccountChange -Id $Id -Confirm:$false | Out-Null
+            if ($Spec.Secret) { return 'Marked for change (CPM-generated; the Secret was ignored because ChangeMode is Generated)' }
+            return 'Marked for change (CPM-generated password)'
+        }
+    }
+}
+
+function Read-ChangeMode {
+    # Menu: how to change the password. Returns Generated, Specified, VaultOnly, '' (CSV: decide per row) or $null (back).
+    param([switch]$Csv)
+    Write-Host ''
+    Write-Host 'How should the password be changed?'
+    if ($Csv) {
+        Write-Host '  1) Per row: the password in the Secret column when there is one (CPM sets it on the target),'
+        Write-Host '     otherwise CPM-generated. A ChangeMode column overrides this for its row. (default)'
+        Write-Host '  2) CPM generates every password (the Secret column is ignored)'
+        Write-Host '  3) Specified: the CPM sets each row''s Secret on the target now'
+        Write-Host '  4) Vault only: update each row''s Secret in the Vault; targets are not changed'
+    } else {
+        Write-Host '  1) CPM generates the new password per the platform policy (default)'
+        Write-Host '  2) I specify the new password; the CPM sets it on the target now'
+        Write-Host '  3) I specify the new password; update it in the Vault only (target not changed)'
+    }
+    Write-Host '  B) Back'
+    while ($true) {
+        $c = (Read-Host 'Choose (Enter for 1)').Trim()
+        if ($c -match '^(?i)b$') { return $null }
+        if ($Csv) {
+            switch ($c) { '' { return '' } '1' { return '' } '2' { return 'Generated' } '3' { return 'Specified' } '4' { return 'VaultOnly' } }
+            Write-Host '  Enter 1-4 or B.' -ForegroundColor Red
+        } else {
+            switch ($c) { '' { return 'Generated' } '1' { return 'Generated' } '2' { return 'Specified' } '3' { return 'VaultOnly' } }
+            Write-Host '  Enter 1-3 or B.' -ForegroundColor Red
+        }
+    }
+}
+
 # ------------------------------------------------------------------ specs and changes
 
 # CSV columns the script reads itself, plus the read-only columns of its own exports (so an export can be
@@ -354,7 +454,7 @@ $script:AccountCsvColumns = @(
     'AccountId', 'SafeName', 'UserName', 'Address', 'Search', 'Name', 'PlatformId', 'SecretType',
     'AutomaticManagement', 'ManualManagementReason', 'RemoteMachines', 'AccessRestrictedToRemoteMachines',
     'NewName', 'NewAddress', 'NewUserName', 'NewPlatformId',
-    'LinkType', 'LinkedAccountId', 'LinkedSafe', 'LinkedName', 'LinkedFolder', 'Secret', 'Password',
+    'LinkType', 'LinkedAccountId', 'LinkedSafe', 'LinkedName', 'LinkedFolder', 'Secret', 'Password', 'ChangeMode',
     'CPMStatus', 'LastModified', 'LastVerified', 'LastReconciled', 'Created',
     'Row', 'Action', 'Target', 'Id', 'Status', 'Message'
 )
@@ -395,6 +495,7 @@ function ConvertTo-AccountSpec {
             LinkedSafe             = Get-RowValue $Row 'LinkedSafe'
             LinkedName             = Get-RowValue $Row 'LinkedName'
             LinkedFolder           = Get-RowValue $Row 'LinkedFolder'
+            ChangeMode             = $(if (Get-RowValue $Row 'ChangeMode') { Get-RowValue $Row 'ChangeMode' } else { $ChangeMode })
             Secret                 = $null
         }
     }
@@ -425,7 +526,8 @@ function ConvertTo-AccountSpec {
         LinkedSafe             = $LinkedSafe
         LinkedName             = $LinkedName
         LinkedFolder           = $LinkedFolder
-        Secret                 = $Secret
+        ChangeMode             = $ChangeMode
+        Secret                 = $(if ($Action -eq 'ChangeCredential') { $NewPassword } else { $Secret })
     }
 }
 
@@ -835,6 +937,18 @@ function Invoke-AccountAction {
             } else {
                 Write-Host 'This CSV has no Secret column, so the accounts are created without secrets.' -ForegroundColor Cyan
             }
+        } elseif ($Action -eq 'ChangeCredential') {
+            $secretCol = Get-CsvSecretColumn -Rows $rows
+            if ($NewPassword) { Write-Warning 'A CSV run takes passwords from its Secret column only. -NewPassword is ignored.' }
+            if ($secretCol) {
+                Write-Host ("Using the passwords in the '{0}' column. Rows without one get a CPM-generated password unless their ChangeMode needs one." -f $secretCol) -ForegroundColor Yellow
+            } else {
+                Write-Host 'This CSV has no Secret column: rows set to Specified or VaultOnly will fail; the rest get CPM-generated passwords.' -ForegroundColor Cyan
+            }
+        } elseif ($Action -eq 'ReconcileCredential') {
+            # Reconcile takes no password. Read the column anyway so the plain text is cleared from memory.
+            $secretCol = Get-CsvSecretColumn -Rows $rows
+            if ($secretCol) { Write-Warning ("Reconcile cannot use a specified password (the API does not accept one), so the '{0}' column is ignored. Use ChangeCredential to set a password." -f $secretCol) }
         }
         $r = 0
         foreach ($row in $rows) {
@@ -843,7 +957,8 @@ function Invoke-AccountAction {
             if ($secretCol) { $sec = ConvertFrom-CsvSecret -Row $row -Column $secretCol }
             try {
                 $spec = ConvertTo-AccountSpec -Row $row -Index $r
-                if ($secretCol) { $spec.Secret = $sec; $sec = $null }
+                if ($secretCol -and $Action -ne 'ReconcileCredential') { $spec.Secret = $sec; $sec = $null }
+                elseif ($sec) { $sec.Dispose(); $sec = $null }
                 $specs.Add($spec)
             } catch {
                 if ($sec) { $sec.Dispose() }
@@ -934,7 +1049,11 @@ function Invoke-AccountAction {
                             $msg = 'Unlinked {0}' -f $link.Label
                         }
                         'DeleteAccount' { Remove-PCloudAccount -Id $id -Confirm:$false }
-                        'ChangeCredential' { Invoke-PCloudAccountChange -Id $id -Confirm:$false | Out-Null; $msg = 'Marked for change' }
+                        'ChangeCredential' {
+                            # A password read from the CSV is disposed as soon as its row is done.
+                            try { $msg = Invoke-ChangeCredential -Id $id -Spec $spec }
+                            finally { if ($CsvPath -and $spec.Secret) { $spec.Secret.Dispose(); $spec.Secret = $null } }
+                        }
                         'VerifyCredential' { Invoke-PCloudAccountVerify -Id $id -Confirm:$false | Out-Null; $msg = 'Marked for verify' }
                         'ReconcileCredential' { Invoke-PCloudAccountReconcile -Id $id -Confirm:$false | Out-Null; $msg = 'Marked for reconcile' }
                     }
@@ -1025,11 +1144,27 @@ if ($Action) {
     } elseif (-not $CsvPath -and $Action -notin @('GetAccounts', 'AccountDependents') -and -not $AccountId -and -not ($SafeName -and $UserName)) {
         $AccountId = Read-Host 'Account ID'
     }
+    if ($Action -eq 'ReconcileCredential' -and $NewPassword) {
+        throw 'Reconcile cannot use a specified password: the API does not accept one, so the CPM always generates it. Use -Action ChangeCredential -ChangeMode Specified (or VaultOnly) to set a password you choose.'
+    }
+    if ($Action -ne 'ChangeCredential' -and $NewPassword) { throw '-NewPassword is only used by -Action ChangeCredential.' }
+    if ($Action -ne 'ChangeCredential' -and $ChangeMode) { throw '-ChangeMode is only used by -Action ChangeCredential.' }
+    $createdNewPassword = $false
+    if (-not $CsvPath -and $Action -eq 'ChangeCredential' -and ($ChangeMode -eq 'Specified' -or $ChangeMode -eq 'VaultOnly') -and -not $NewPassword) {
+        $lbl = $AccountId
+        if (-not $lbl) { $lbl = '{0}@{1}' -f $UserName, $Address }
+        $NewPassword = Read-PCloudNewPassword -Label ('account {0}' -f $lbl)
+        if (-not $NewPassword) { Write-Host 'No password entered. Nothing changed.'; return }
+        $createdNewPassword = $true
+    }
     if (-not $CsvPath -and ($Action -eq 'LinkAccount' -or $Action -eq 'UnlinkAccount') -and -not $LinkType) { $LinkType = Read-Host 'Link type (e.g. LogonAccount, ReconcileAccount, or the index number)' }
     if (-not $CsvPath -and $Action -eq 'LinkAccount' -and -not $LinkedAccountId -and -not ($LinkedSafe -and $LinkedName)) { $LinkedAccountId = Read-Host 'Linked account ID' }
     Connect-PCloudIfNeeded -IdentityUrl $IdentityUrl -Subdomain $Subdomain -PCloudUrl $PCloudUrl -Credential $Credential -AuthMethod $AuthMethod
     # Only dispose a password this script asked for; a -Secret passed in belongs to the caller.
-    try { Invoke-AccountAction } finally { if ($createdSecret -and $Secret) { $Secret.Dispose() } }
+    try { Invoke-AccountAction } finally {
+        if ($createdSecret -and $Secret) { $Secret.Dispose() }
+        if ($createdNewPassword -and $NewPassword) { $NewPassword.Dispose() }
+    }
     return
 }
 
@@ -1042,11 +1177,15 @@ $original = @{
     Name = $Name; PlatformId = $PlatformId; PlatformAccountProperties = $PlatformAccountProperties
     DisableAutomaticManagement = [bool]$DisableAutomaticManagement; ManualManagementReason = $ManualManagementReason
     LinkType = $LinkType; LinkedAccountId = $LinkedAccountId; LinkedSafe = $LinkedSafe; LinkedName = $LinkedName; LinkedFolder = $LinkedFolder
+    ChangeMode = $ChangeMode
 }
+# A -NewPassword passed in belongs to the caller; one asked for in the menu is disposed after its action.
+$originalNewPassword = $NewPassword
 
 while ($true) {
     foreach ($k in $original.Keys) { Set-Variable -Name $k -Value $original[$k] -Scope Script }
     $script:Secret = $null
+    $script:NewPassword = $originalNewPassword
     $Action = $null
 
     $Action = Read-MainMenu -Title 'Account management - choose an action:' -Actions $actions -Descriptions $actionHelp
@@ -1059,6 +1198,14 @@ while ($true) {
             $f = Read-ExistingFile -Prompt 'CSV file path (leave blank for a single account, B to go back)'
             if ($null -eq $f) { continue }
             if ($f) { $CsvPath = $f }
+        }
+        if ($Action -eq 'ReconcileCredential') {
+            Write-Host 'Reconcile always uses a password the CPM generates (the API does not accept one). To set a password you choose, use ChangeCredential.' -ForegroundColor Cyan
+        }
+        if ($Action -eq 'ChangeCredential' -and $CsvPath) {
+            $m = Read-ChangeMode -Csv
+            if ($null -eq $m) { continue }
+            $ChangeMode = $m
         }
 
         if (-not $CsvPath) {
@@ -1076,6 +1223,19 @@ while ($true) {
                 default {
                     $acct = Read-AccountTarget
                     if ($null -eq $acct) { $Action = $null } else { $AccountId = $acct.id }
+                    if ($Action -eq 'ChangeCredential') {
+                        $m = Read-ChangeMode
+                        if ($null -eq $m) { $Action = $null } else { $ChangeMode = $m }
+                        if ($Action -and $m -ne 'Generated') {
+                            $lbl = '{0}@{1} in safe {2}' -f $acct.userName, $acct.address, $acct.safeName
+                            if (-not $NewPassword) { $NewPassword = Read-PCloudNewPassword -Label $lbl }
+                            if (-not $NewPassword) { $Action = $null }
+                        }
+                        if ($Action) {
+                            $what = @{ Generated = 'a CPM-generated password'; Specified = 'the password you entered (the CPM sets it on the target now)'; VaultOnly = 'the password you entered, in the Vault only (target not changed)' }[$m]
+                            if (-not (Read-YesNo ('Change the password of {0}@{1} to {2}?' -f $acct.userName, $acct.address, $what) $true)) { $Action = $null }
+                        }
+                    }
                     if ($Action -eq 'LinkAccount' -or $Action -eq 'UnlinkAccount') {
                         if (-not (Read-NewLink -Account $acct -Unlink:($Action -eq 'UnlinkAccount'))) { $Action = $null }
                     }
@@ -1094,6 +1254,8 @@ while ($true) {
         Write-Host 'Returning to the main menu.' -ForegroundColor Yellow
     } finally {
         if ($script:Secret) { $script:Secret.Dispose(); $script:Secret = $null }
+        if ($script:NewPassword -and -not [object]::ReferenceEquals($script:NewPassword, $originalNewPassword)) { $script:NewPassword.Dispose() }
+        $script:NewPassword = $null
         $PromptForPasswords = [switch]$false
     }
 }

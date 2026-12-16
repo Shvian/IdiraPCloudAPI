@@ -1,0 +1,4 @@
+AccountId,SafeName,UserName,Address,ChangeMode,Secret
+12_34,,,,Generated,
+,Linux-Root,root,10.0.0.5,Specified,
+,Win-Servers,Administrator,srv01.acme.local,VaultOnly,
