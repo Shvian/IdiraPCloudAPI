@@ -349,7 +349,7 @@ function Format-PCloudTraceBody {
     # Text of a request or response body that is safe to show, or a short note saying why it is withheld.
     param($Body, [string]$Uri, [bool]$IsIdentity, [switch]$Response)
     if ($null -eq $Body) { return $null }
-    if ($IsIdentity) { return '<withheld: Identity bodies can hold credentials and tokens>' }
+    if ($IsIdentity) { return '<withheld: sign-in bodies can hold credentials and tokens>' }
     if ($Uri -match $script:PCloudSecretPaths) { return '<withheld: this endpoint carries a credential>' }
     $text = $null
     if ($Body -is [byte[]]) {
@@ -381,8 +381,8 @@ function Write-PCloudTraceRequest {
         foreach ($k in $headers.Keys) {
             $v = [string]$headers[$k]
             if ([string]$k -match '(?i)^authorization$') {
-                $scheme = ($v -split ' ')[0]
-                $v = '{0} <redacted>' -f $scheme
+                # 'Bearer <token>' shows its scheme; a bare PVWA (CyberArk) token shows nothing.
+                if ($v -match '^(?i)(Bearer|Basic) ') { $v = '{0} <redacted>' -f ($v -split ' ')[0] } else { $v = '<redacted>' }
             } elseif ([string]$k -match ('(?i){0}|key|cookie|auth' -f $script:PCloudSecretNames)) { $v = '<redacted>' }
             Write-PCloudTrace ('    {0}: {1}' -f $k, $v)
         }
@@ -454,7 +454,7 @@ function Invoke-PCloudHttp {
     # The trace below replaces Invoke-WebRequest's own verbose lines.
     if (-not $Params.ContainsKey('Verbose')) { $Params['Verbose'] = $false }
     # Bodies are only ever traced for Privilege Cloud itself, never for Identity (sign-in, MFA, tokens).
-    $traceHide = $isIdentity -or ($Service -match '(?i)identity')
+    $traceHide = $isIdentity -or ($Service -match '(?i)identity|sign-in')
     $attempt = 0
     while ($true) {
         $attempt++
@@ -586,7 +586,7 @@ function Invoke-PCloudRequestCore {
 
         # The token lives in the session as a SecureString; it is decoded only for this request.
         $headers = @{
-            'Authorization' = 'Bearer ' + (ConvertFrom-PCloudSecureString $script:PCloudSession.AccessToken)
+            'Authorization' = (Get-PCloudAuthorizationValue)
             'Accept'        = 'application/json'
         }
         $params = @{

@@ -68,6 +68,8 @@ function Invoke-PCloudIdentityQuery {
 
 function Get-PCloudDirectoryCache {
     # Loads Identity role names once per session. Returns $null if Identity cannot be read.
+    # A self-hosted PVWA (CyberArk) session has no Identity tenant.
+    if ($null -ne $script:PCloudSession -and $script:PCloudSession.AuthMethod -eq 'CyberArk') { return $null }
     if ($null -ne $script:PCloudDirectoryCache) {
         if ($script:PCloudDirectoryCache.Available) { return $script:PCloudDirectoryCache }
         return $null
@@ -105,6 +107,20 @@ function Test-PCloudIdentityUser {
     return $found
 }
 
+function Get-PCloudVaultMemberType {
+    # Self-hosted PVWA: 'User' or 'Group' when the name matches a Vault user or group exactly, else $null.
+    param([Parameter(Mandatory = $true)][string]$Name)
+    try {
+        $users = @(Get-PCloudUser -Search $Name | Where-Object { [string]$_.username -eq $Name })
+        if ($users.Count -gt 0) { return 'User' }
+        $groups = @(Get-PCloudGroup -Search $Name | Where-Object { [string]$_.groupName -eq $Name })
+        if ($groups.Count -gt 0) { return 'Group' }
+    } catch {
+        Write-Verbose ('Vault users and groups could not be searched for {0}: {1}' -f $Name, $_.Exception.Message)
+    }
+    return $null
+}
+
 function Resolve-PCloudSafeMemberType {
     <#
     .SYNOPSIS
@@ -114,8 +130,10 @@ function Resolve-PCloudSafeMemberType {
           - A name that matches an Identity role resolves to Role, even if the API reported Group.
           - With -ReportedType User/Group (from the API) the reported type is kept otherwise.
           - Without -ReportedType: role -> Role; Identity user, or a name with '@' -> User; otherwise Group.
-        Returns MemberType, ReportedType and Source ('Identity', 'API' or 'Guess').
+        Returns MemberType, ReportedType and Source ('Identity', 'Vault', 'API' or 'Guess').
         If Identity cannot be read (missing rights), the reported type is kept and Source is 'API'.
+        In a self-hosted PVWA session (-AuthMethod CyberArk) there is no Identity: an unknown type is
+        looked up in the Vault's users (/API/Users) and groups (/API/UserGroups) instead (Source 'Vault').
     .EXAMPLE
         Resolve-PCloudSafeMemberType -MemberName 'Privilege Cloud Users'
     #>
@@ -136,6 +154,9 @@ function Resolve-PCloudSafeMemberType {
                 $isUser = Test-PCloudIdentityUser -Name $MemberName
                 if ($isUser -eq $true) { $type = 'User'; $source = 'Identity' }
             }
+        } elseif (-not $ReportedType -and $null -ne $script:PCloudSession -and $script:PCloudSession.AuthMethod -eq 'CyberArk') {
+            $vaultType = Get-PCloudVaultMemberType -Name $MemberName
+            if ($vaultType) { $type = $vaultType; $source = 'Vault' }
         }
         if (-not $type) {
             $source = 'Guess'

@@ -146,7 +146,7 @@ function Test-PCloudSessionUsable {
 function Connect-PCloudIfNeeded {
     <#
         Reuses an active session. Otherwise prompts for whatever is missing:
-        the sign-in method, the subdomain (via New-PCloudSession), and the credential or MFA steps.
+        the sign-in method, the subdomain or PVWA address (via New-PCloudSession), and the credential or MFA steps.
     #>
     param(
         [string]$IdentityUrl,
@@ -164,11 +164,13 @@ function Connect-PCloudIfNeeded {
     if (-not $AuthMethod) {
         Write-Host '  1) Interactive - your Identity user, with MFA'
         Write-Host '  2) Service user - OAuth2 client credentials'
+        Write-Host '  3) CyberArk - self-hosted PAM (PVWA), Vault user name and password'
         while (-not $AuthMethod) {
             $choice = Read-Host 'Choose sign-in method [1]'
             if (-not $choice -or $choice -eq '1') { $AuthMethod = 'Interactive' }
             elseif ($choice -eq '2') { $AuthMethod = 'ServiceUser' }
-            else { Write-Host 'Enter 1 or 2.' }
+            elseif ($choice -eq '3') { $AuthMethod = 'CyberArk' }
+            else { Write-Host 'Enter 1, 2 or 3.' }
         }
     }
 
@@ -177,8 +179,8 @@ function Connect-PCloudIfNeeded {
     if ($Credential) { $p['Credential'] = $Credential }
     if ($PCloudUrl) { $p['PCloudUrl'] = $PCloudUrl }
     if ($Subdomain) { $p['Subdomain'] = $Subdomain }
-    # New-PCloudSession prompts for the subdomain if missing, then for the credential (ServiceUser)
-    # or the user name and each MFA step (Interactive).
+    # New-PCloudSession prompts for the subdomain if missing (the PVWA address for CyberArk), then for the
+    # credential (ServiceUser), the user name and each MFA step (Interactive), or the Vault user and password (CyberArk).
     New-PCloudSession @p
 }
 
