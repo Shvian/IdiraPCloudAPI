@@ -165,12 +165,14 @@ function Connect-PCloudIfNeeded {
         Write-Host '  1) Interactive - your Identity user, with MFA'
         Write-Host '  2) Service user - OAuth2 client credentials'
         Write-Host '  3) CyberArk - self-hosted PAM (PVWA), Vault user name and password'
+        Write-Host '  4) LDAP - self-hosted PAM (PVWA), directory (AD) user name and password'
         while (-not $AuthMethod) {
             $choice = Read-Host 'Choose sign-in method [1]'
             if (-not $choice -or $choice -eq '1') { $AuthMethod = 'Interactive' }
             elseif ($choice -eq '2') { $AuthMethod = 'ServiceUser' }
             elseif ($choice -eq '3') { $AuthMethod = 'CyberArk' }
-            else { Write-Host 'Enter 1, 2 or 3.' }
+            elseif ($choice -eq '4') { $AuthMethod = 'LDAP' }
+            else { Write-Host 'Enter 1, 2, 3 or 4.' }
         }
     }
 
@@ -180,7 +182,7 @@ function Connect-PCloudIfNeeded {
     if ($PCloudUrl) { $p['PCloudUrl'] = $PCloudUrl }
     if ($Subdomain) { $p['Subdomain'] = $Subdomain }
     # New-PCloudSession prompts for the subdomain if missing (the PVWA address for CyberArk), then for the
-    # credential (ServiceUser), the user name and each MFA step (Interactive), or the Vault user and password (CyberArk).
+    # credential (ServiceUser), the user name and each MFA step (Interactive), or the Vault or directory user and password (CyberArk, LDAP).
     New-PCloudSession @p
 }
 

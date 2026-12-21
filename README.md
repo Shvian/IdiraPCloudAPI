@@ -35,6 +35,7 @@ The Privilege Cloud API base is `https://<subdomain>.privilegecloud.cyberark.clo
 | `Interactive` | Any Identity user, with any sign-in method the policy allows: password, mobile app push, authenticator code, SMS, email, phone call, security question, RADIUS, or SAML through an external identity provider (in the browser) | `POST /Security/StartAuthentication`, then `/Security/AdvanceAuthentication` | Silent, using the Identity refresh token; asks you to sign in again only if that's refused |
 | `AccessToken` | A token you already have | none | None |
 | `CyberArk` | Self-hosted PAM: a CyberArk (Vault) user, against your own PVWA | `POST <PVWA>/PasswordVault/API/auth/CyberArk/Logon` (no Identity) | Signs in again with the stored credential when the Vault ends the session |
+| `LDAP` | Self-hosted PAM: a directory (for example Active Directory) user, against your own PVWA | `POST <PVWA>/PasswordVault/API/auth/LDAP/Logon` (no Identity) | Signs in again with the stored credential when the Vault ends the session |
 
 If you leave out `-AuthMethod`, it's picked for you: `-AccessToken` means `AccessToken`, `-AppId` means `OAuthApp`, and anything else means `ServiceUser`.
 
@@ -43,6 +44,8 @@ If you leave out `-AuthMethod`, it's picked for you: `-AccessToken` means `Acces
 **Interactive:** each MFA step is handled in the console. When several methods are offered you get a numbered menu, unless `-PreferredMechanism` picks one for you. Mechanism names are `UP` (password), `OTP` (mobile app push), `OATH` (authenticator code), `SMS`, `EMAIL`, `PF` (phone call), `SQ` and `RADIUS`. If you pass `-Credential`, its password answers the password step, so you're only asked for MFA. Pushes, SMS and email are polled for approval for up to `-MfaTimeoutSec` (180 by default), and for SMS and email you can type the code instead. Pod redirects (`PodFqdn`) are followed.
 
 **CyberArk (self-hosted PAM):** use this to run the module and scripts against a self-hosted PVWA instead of Privilege Cloud. Give the PVWA address with `-PvwaUrl` (an alias of `-PCloudUrl`), for example `pvwa.acme.local` or `https://pvwa.acme.local/PasswordVault`. No subdomain, Identity tenant or discovery is involved. You're asked for the address, the Vault user name and the password (masked) if you don't pass them. The sign-in uses `concurrentSession`, so it doesn't end your PVWA browser session. Every call then carries `Authorization: <token>` (PVWA tokens have no `Bearer` prefix). PVWA tokens carry no expiry, and the Vault ends them after its inactivity timeout, so on a 401 the module signs in again with its stored copy of your credential and retries once. `Remove-PCloudSession`, `Disconnect-PCloudSession`, the idle sign-out and X in the main menu all log the token off on the server (`POST /API/Auth/Logoff`) before disposing it. The PVWA certificate must be trusted by Windows (an internal CA in the machine's trusted roots works); certificate checks are never turned off. In the safe member menus, a member whose type isn't given is looked up in the Vault's users and groups, since there's no Identity directory. Features that only exist in Privilege Cloud's Gen 3 API (account dependents and the master rotation policy) aren't available on a self-hosted PVWA, and their menus show the PVWA's error and return to the menu.
+
+**LDAP (self-hosted PAM):** the same as `CyberArk` (PVWA address, `concurrentSession`, bare token header, sign-in again on a 401, log off on sign-out), but for a directory user that the Vault knows through an LDAP directory mapping. Enter the user name the way your PVWA's LDAP sign-in page expects it, usually the `sAMAccountName` (`jdoe`) or the UPN (`jdoe@acme.local`). If the sign-in is refused, check that the user is in a group mapped to the Vault, that the account isn't locked or expired in the directory, and that LDAP authentication is enabled on the PVWA.
 
 **SAML (federated) users:** when your Identity user signs in through an external identity provider (Entra ID, Okta, ADFS, Ping and so on), Interactive opens your default browser at the provider's sign-in page. Sign in there as usual, MFA included. The console then finishes on its own: it polls `POST /Security/OobAuthStatus` until the browser sign-in completes, or, if Identity shows a PIN in the browser, asks you for it (masked). The token is issued to the console's own Identity session and never passes through the browser. If the browser doesn't open, the console prints the link. It waits up to `-MfaTimeoutSec` (at least 2 minutes). This is the same flow CyberArk's ark-sdk uses.
 
@@ -55,7 +58,7 @@ Before every API call, the module checks when the token expires and renews it if
 | `ServiceUser`, `OAuthApp` | Client credentials don't come with refresh tokens, so it requests a fresh token with the stored secret. Nothing is asked of you. |
 | `Interactive` | It uses the Identity refresh token (`POST /OAuth2/RefreshToken/__idaptive_cybr_user_oidc`, with the sign-in cookies). If Identity refuses, it warns and asks you to sign in again, then carries on. |
 | `AccessToken` | It can't renew. You get a warning if the token you supplied has already expired. |
-| `CyberArk` | PVWA tokens have no expiry time, so nothing happens ahead of time. When a call gets a 401, it logs on again with the stored credential and retries. |
+| `CyberArk`, `LDAP` | PVWA tokens have no expiry time, so nothing happens ahead of time. When a call gets a 401, it logs on again with the stored credential and retries. |
 
 If a call still returns 401, the module renews once and retries that call. `Get-PCloudSession` shows `ExpiresAt`, `LastRenewed` and `RefreshTokenAvailable`. Before a long stretch with no API calls, run `Update-PCloudSession` to renew if the token is close to expiry, or `Update-PCloudSession -Force` to renew now.
 
@@ -108,6 +111,9 @@ New-PCloudSession -AuthMethod AccessToken -Subdomain acme -AccessToken (Read-Hos
 
 # Self-hosted PAM: a CyberArk Vault user against your own PVWA (asks for the password, masked)
 New-PCloudSession -AuthMethod CyberArk -PvwaUrl pvwa.acme.local -UserName administrator
+
+# Self-hosted PAM: an Active Directory user through the Vault's LDAP integration
+New-PCloudSession -AuthMethod LDAP -PvwaUrl pvwa.acme.local -UserName jdoe
 
 # Through a corporate proxy
 New-PCloudSession ... -Proxy http://proxy.acme.local:8080 -ProxyUseDefaultCredentials
@@ -258,9 +264,9 @@ cd C:\Tools\IdiraPCloud
 
 Each script loads the module itself and reuses any active session, for example one you opened with `New-PCloudSession`. **If there's no active session, or the session's token has expired and can't be renewed, the script prompts you to sign in:**
 
-1. It asks for the sign-in method, **Interactive** (your Identity user with MFA, the default), **Service user**, or **CyberArk** (self-hosted PVWA), unless you passed `-AuthMethod`.
-2. It asks for the subdomain, unless you passed `-Subdomain` or `-PCloudUrl`. The Identity tenant is then found automatically. For CyberArk it asks for the PVWA address instead, unless you passed `-PvwaUrl` (or `-PCloudUrl`).
-3. It asks for your user name and each MFA step (Interactive), for the service user's credential, or for the Vault user name and password (CyberArk), unless you passed `-Credential`.
+1. It asks for the sign-in method, **Interactive** (your Identity user with MFA, the default), **Service user**, **CyberArk** (self-hosted PVWA, Vault user) or **LDAP** (self-hosted PVWA, directory user), unless you passed `-AuthMethod`.
+2. It asks for the subdomain, unless you passed `-Subdomain` or `-PCloudUrl`. The Identity tenant is then found automatically. For CyberArk and LDAP it asks for the PVWA address instead, unless you passed `-PvwaUrl` (or `-PCloudUrl`).
+3. It asks for your user name and each MFA step (Interactive), for the service user's credential, or for the user name and password (CyberArk, LDAP), unless you passed `-Credential`.
 
 So `.\Export-AccountInventory.ps1` on its own is enough. Pass the parameters to skip the prompts, for example `-AuthMethod ServiceUser -Subdomain acme -Credential $cred` for an unattended run. All the scripts that change something support `-WhatIf`.
 
@@ -471,7 +477,7 @@ Win-Domain,WinDomain,acme.local,svc_sql,false,Service account,ACME,
 The module treats credentials and other sensitive data with security as the first priority:
 
 - **Credentials and secrets are SecureStrings end to end.** Sign-in uses `PSCredential` (from `Get-Credential`), and supplied tokens use `-AccessToken` as a `SecureString`. Account secrets (`-Secret`, `-NewCredentials`) and retrieved passwords are SecureStrings too. A secret becomes plain text only while the HTTPS request body is being built, and that variable is cleared straight afterwards.
-- **Self-hosted PVWA tokens are logged off.** A `CyberArk` session ends its token on the server (`POST /API/Auth/Logoff`) when you sign out, log out or hit the idle limit, and the `-Verbose` trace never shows the sign-in body, the token or the `Authorization` header.
+- **Self-hosted PVWA tokens are logged off.** A `CyberArk` or `LDAP` session ends its token on the server (`POST /API/Auth/Logoff`) when you sign out, log out or hit the idle limit, and the `-Verbose` trace never shows the sign-in body, the token or the `Authorization` header.
 - **Tokens are stored as SecureStrings in memory.** That covers the access token and the Identity refresh token. The bearer header is decoded per request and then dropped, and replaced tokens are disposed.
 - **The session keeps its own copy of your credential.** `Remove-PCloudSession` disposes that copy, the tokens and the Identity cookies, and leaves your `$cred` object untouched. Starting a new session disposes the previous one first.
 - **Every prompt is masked.** Passwords, OTP and SMS/email codes, and security answers are all read with `Read-Host -AsSecureString`.

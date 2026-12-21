@@ -68,8 +68,8 @@ function Invoke-PCloudIdentityQuery {
 
 function Get-PCloudDirectoryCache {
     # Loads Identity role names once per session. Returns $null if Identity cannot be read.
-    # A self-hosted PVWA (CyberArk) session has no Identity tenant.
-    if ($null -ne $script:PCloudSession -and $script:PCloudSession.AuthMethod -eq 'CyberArk') { return $null }
+    # A self-hosted PVWA (CyberArk or LDAP) session has no Identity tenant.
+    if ($null -ne $script:PCloudSession -and (Test-PCloudVaultAuthMethod $script:PCloudSession.AuthMethod)) { return $null }
     if ($null -ne $script:PCloudDirectoryCache) {
         if ($script:PCloudDirectoryCache.Available) { return $script:PCloudDirectoryCache }
         return $null
@@ -132,7 +132,7 @@ function Resolve-PCloudSafeMemberType {
           - Without -ReportedType: role -> Role; Identity user, or a name with '@' -> User; otherwise Group.
         Returns MemberType, ReportedType and Source ('Identity', 'Vault', 'API' or 'Guess').
         If Identity cannot be read (missing rights), the reported type is kept and Source is 'API'.
-        In a self-hosted PVWA session (-AuthMethod CyberArk) there is no Identity: an unknown type is
+        In a self-hosted PVWA session (-AuthMethod CyberArk or LDAP) there is no Identity: an unknown type is
         looked up in the Vault's users (/API/Users) and groups (/API/UserGroups) instead (Source 'Vault').
     .EXAMPLE
         Resolve-PCloudSafeMemberType -MemberName 'Privilege Cloud Users'
@@ -154,7 +154,7 @@ function Resolve-PCloudSafeMemberType {
                 $isUser = Test-PCloudIdentityUser -Name $MemberName
                 if ($isUser -eq $true) { $type = 'User'; $source = 'Identity' }
             }
-        } elseif (-not $ReportedType -and $null -ne $script:PCloudSession -and $script:PCloudSession.AuthMethod -eq 'CyberArk') {
+        } elseif (-not $ReportedType -and $null -ne $script:PCloudSession -and (Test-PCloudVaultAuthMethod $script:PCloudSession.AuthMethod)) {
             $vaultType = Get-PCloudVaultMemberType -Name $MemberName
             if ($vaultType) { $type = $vaultType; $source = 'Vault' }
         }
