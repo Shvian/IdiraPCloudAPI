@@ -19,6 +19,13 @@ function Initialize-PCloudTls {
     }
 }
 
+function Test-PCloudVaultAuthMethod {
+    # True for the self-hosted PVWA sign-in methods (CyberArk and LDAP), which use a PVWA session token
+    # instead of an Identity token.
+    param([string]$AuthMethod)
+    return (@('CyberArk', 'LDAP') -contains $AuthMethod)
+}
+
 function Assert-PCloudHttpsUrl {
     # Secrets and tokens are only ever sent over HTTPS.
     param([Parameter(Mandatory = $true)][string]$Url, [string]$Name = 'URL')

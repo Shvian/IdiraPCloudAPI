@@ -11,6 +11,8 @@
 #   AccessToken  - A token supplied by the caller (never renewed)
 #   CyberArk     - Self-hosted PAM: a CyberArk Vault user signs in to the PVWA
 #                  POST {PVWA}/PasswordVault/API/auth/CyberArk/Logon; header 'Authorization: <token>'
+#   LDAP         - Self-hosted PAM: a directory (LDAP/AD) user signs in to the PVWA
+#                  POST {PVWA}/PasswordVault/API/auth/LDAP/Logon; header 'Authorization: <token>'
 #
 # Renewal: before every API call the token's expiry (from expires_in, or the JWT 'exp' claim) is
 # checked, and the token is renewed when it is within RefreshThresholdSec of expiring.
@@ -18,7 +20,7 @@
 #                          with the stored client secret (no user interaction).
 #   Interactive          - the Identity refresh token is used (POST /OAuth2/RefreshToken/...);
 #                          if Identity refuses it, the user is asked to sign in again.
-#   CyberArk             - PVWA tokens carry no expiry; the Vault ends them after inactivity. On a 401
+#   CyberArk, LDAP       - PVWA tokens carry no expiry; the Vault ends them after inactivity. On a 401
 #                          the module logs on again with the stored credential (no user interaction).
 
 function Get-PCloudWebParams {
@@ -60,7 +62,7 @@ function Set-PCloudSessionToken {
     $s = $script:PCloudSession
     if ($s.AccessToken -is [System.Security.SecureString]) { $s.AccessToken.Dispose() }
     $s.AccessToken = ConvertTo-PCloudSecureString $Token
-    if ($s.AuthMethod -ne 'CyberArk') { $s.TokenType = 'Bearer' }
+    if (-not (Test-PCloudVaultAuthMethod $s.AuthMethod)) { $s.TokenType = 'Bearer' }
     $exp = Get-PCloudJwtExpiry $Token
     if ($ExpiresIn -gt 0) {
         $byLifetime = (Get-Date).AddSeconds($ExpiresIn)
@@ -108,7 +110,7 @@ function Request-PCloudToken {
         return
     }
 
-    if ($s.AuthMethod -eq 'CyberArk') {
+    if (Test-PCloudVaultAuthMethod $s.AuthMethod) {
         Request-PCloudVaultToken
         return
     }
@@ -118,17 +120,19 @@ function Request-PCloudToken {
 
 function Get-PCloudAuthorizationValue {
     # The Authorization header value for the current session: 'Bearer <token>' for Identity tokens,
-    # the bare token for a self-hosted PVWA (CyberArk) session.
+    # the bare token for a self-hosted PVWA (CyberArk or LDAP) session.
     $s = $script:PCloudSession
     $plain = ConvertFrom-PCloudSecureString $s.AccessToken
-    if ($s.TokenType -eq 'CyberArk') { return $plain }
+    if ($s.TokenType -eq 'PVWA') { return $plain }
     return ('Bearer ' + $plain)
 }
 
 function Request-PCloudVaultToken {
-    # Self-hosted PAM: CyberArk Vault authentication through the PVWA.
+    # Self-hosted PAM: CyberArk (Vault user) or LDAP (directory user) authentication through the PVWA.
     $s = $script:PCloudSession
-    $logonUri = '{0}/API/auth/CyberArk/Logon' -f $s.PCloudUrl.TrimEnd('/')
+    $method = 'CyberArk'
+    if ($s.AuthMethod -eq 'LDAP') { $method = 'LDAP' }
+    $logonUri = '{0}/API/auth/{1}/Logon' -f $s.PCloudUrl.TrimEnd('/'), $method
     Assert-PCloudHttpsUrl -Url $logonUri -Name 'PVWA URL'
 
     # concurrentSession lets this run alongside the user's other PVWA sessions (browser, other scripts).
@@ -147,15 +151,19 @@ function Request-PCloudVaultToken {
 
     try {
         # 'sign-in' in the service name keeps the body and the returned token out of the -Verbose trace.
-        $response = Invoke-PCloudHttp -Params $params -Service 'CyberArk Vault sign-in'
+        $response = Invoke-PCloudHttp -Params $params -Service ('{0} PVWA sign-in' -f $method)
     } catch {
         $detail = Get-PCloudErrorDetail -ErrorRecord $_
-        $msg = 'CyberArk Vault sign-in failed at {0}' -f $logonUri
+        $msg = '{0} sign-in to the PVWA failed at {1}' -f $method, $logonUri
         if ($detail.StatusCode) { $msg += " | HTTP $($detail.StatusCode)" }
         if ($detail.ErrorCode) { $msg += " | $($detail.ErrorCode)" }
         if ($detail.ErrorMessage) { $msg += " | $($detail.ErrorMessage)" }
         if ($detail.StatusCode -eq 403 -or $detail.StatusCode -eq 401) {
-            $msg += ' | Check the user name and password, that the user is a CyberArk (Vault) user and is not suspended, and that the PVWA allows CyberArk authentication.'
+            if ($method -eq 'LDAP') {
+                $msg += ' | Check the user name (as your PVWA expects it, usually the sAMAccountName or UPN) and password, that the user is in a group mapped to the Vault by an LDAP directory mapping, that the account is not locked, and that the PVWA allows LDAP authentication.'
+            } else {
+                $msg += ' | Check the user name and password, that the user is a CyberArk (Vault) user and is not suspended, and that the PVWA allows CyberArk authentication.'
+            }
         } elseif (-not $detail.StatusCode) {
             $msg += ' | Check the PVWA address and that this machine trusts its certificate.'
         }
@@ -181,7 +189,7 @@ function Request-PCloudVaultToken {
 function Invoke-PCloudVaultLogoff {
     # Best effort: ends the PVWA session token on the server (POST /API/Auth/Logoff). Never throws.
     $s = $script:PCloudSession
-    if ($null -eq $s -or -not $s.AccessToken -or $s.AuthMethod -ne 'CyberArk') { return }
+    if ($null -eq $s -or -not $s.AccessToken -or -not (Test-PCloudVaultAuthMethod $s.AuthMethod)) { return }
     try {
         Initialize-PCloudTls
         $params = Get-PCloudWebParams
@@ -189,7 +197,7 @@ function Invoke-PCloudVaultLogoff {
         $params['Uri'] = '{0}/API/Auth/Logoff' -f $s.PCloudUrl.TrimEnd('/')
         $params['TimeoutSec'] = 15
         $params['Headers'] = @{ 'Authorization' = (Get-PCloudAuthorizationValue); 'Accept' = 'application/json' }
-        $null = Invoke-PCloudHttp -Params $params -Raw -Service 'CyberArk Vault sign-in'
+        $null = Invoke-PCloudHttp -Params $params -Raw -Service 'PVWA sign-in'
         Write-Verbose 'Logged off the PVWA session.'
     } catch {
         Write-Verbose ('PVWA logoff did not complete ({0}); the Vault ends the session after its inactivity timeout.' -f $_.Exception.Message)
@@ -256,9 +264,9 @@ function Update-PCloudTokenIfNeeded {
     if (-not $s.CanRefresh) { return }
     if (-not $s.AccessToken) { Request-PCloudToken; return }
     if ($null -eq $s.ExpiresAt) {
-        # Expiry unknown: interactive and PVWA (CyberArk) tokens are then renewed on 401;
+        # Expiry unknown: interactive and PVWA (CyberArk, LDAP) tokens are then renewed on 401;
         # client-credential tokens are re-requested.
-        if ($s.AuthMethod -ne 'Interactive' -and $s.AuthMethod -ne 'CyberArk') { Request-PCloudToken }
+        if ($s.AuthMethod -ne 'Interactive' -and -not (Test-PCloudVaultAuthMethod $s.AuthMethod)) { Request-PCloudToken }
         return
     }
     $threshold = 120

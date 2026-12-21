@@ -156,7 +156,7 @@ param(
     [string]$Subdomain,
     [Alias('PvwaUrl')][string]$PCloudUrl,
     [System.Management.Automation.PSCredential]$Credential,
-    [ValidateSet('ServiceUser', 'Interactive', 'CyberArk')][string]$AuthMethod,
+    [ValidateSet('ServiceUser', 'Interactive', 'CyberArk', 'LDAP')][string]$AuthMethod,
 
     # -Log records the run (screen output and what you type at normal prompts) to Logs\ in the IdiraPCloud folder.
     [switch]$Log,

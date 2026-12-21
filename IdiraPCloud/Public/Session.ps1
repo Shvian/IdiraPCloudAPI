@@ -28,6 +28,11 @@ function New-PCloudSession {
                        tenant is used. The token is sent as 'Authorization: <token>'. When the Vault ends
                        the session (401), the module signs in again with the stored credential, and
                        Remove-PCloudSession logs the token off (POST /API/Auth/Logoff).
+          LDAP         Self-hosted PAM (PVWA): a directory (e.g. Active Directory) user that the Vault
+                       knows through an LDAP directory mapping.
+                       POST https://<pvwa>/PasswordVault/API/auth/LDAP/Logon
+                       Otherwise the same as CyberArk: -PvwaUrl, the bare token header, sign-in again
+                       on a 401 and log off on sign-out.
 
         Token renewal: before every API call the token's expiry is checked (expires_in, or the JWT
         'exp' claim), and it is renewed -RefreshThresholdSec seconds early. ServiceUser and OAuthApp
@@ -35,7 +40,7 @@ function New-PCloudSession {
         only asks you to sign in again if Identity refuses it. A 401 also triggers one renewal and retry.
 
         If -AuthMethod is not given: -AccessToken implies AccessToken, -AppId implies OAuthApp,
-        otherwise ServiceUser. CyberArk (self-hosted) is only used when asked for.
+        otherwise ServiceUser. CyberArk and LDAP (self-hosted) are only used when asked for.
     .PARAMETER Subdomain
         Privilege Cloud subdomain, e.g. 'acme' for acme.cyberark.cloud (a full URL is also accepted).
         Builds https://<Subdomain>.privilegecloud.cyberark.cloud/PasswordVault and is used to find the
@@ -45,15 +50,16 @@ function New-PCloudSession {
         automatically by following the redirect from https://<subdomain>.cyberark.cloud.
     .PARAMETER PCloudUrl
         Full Privilege Cloud base URL ending in /PasswordVault. Use instead of -Subdomain if your URL differs.
-        With -AuthMethod CyberArk this is the self-hosted PVWA address, e.g. pvwa.acme.local or
+        With -AuthMethod CyberArk or LDAP this is the self-hosted PVWA address, e.g. pvwa.acme.local or
         https://pvwa.acme.local/PasswordVault (alias -PvwaUrl). You are prompted for it if it is missing.
     .PARAMETER Credential
         ServiceUser/OAuthApp: the client ID and secret (service user name with suffix and its password).
         Interactive: optional. The user name is used, and the password answers the password step
         so you are only prompted for MFA.
-        CyberArk: the Vault user name and password. If missing, you are asked for them (password masked).
+        CyberArk: the Vault user name and password. LDAP: the directory user name (as the PVWA expects it,
+        usually the sAMAccountName or UPN) and password. If missing, you are asked for them (password masked).
     .PARAMETER UserName
-        Interactive or CyberArk: the user name, if you do not pass -Credential.
+        Interactive, CyberArk or LDAP: the user name, if you do not pass -Credential.
     .PARAMETER PreferredMechanism
         Interactive only: MFA methods to pick automatically when several are offered, in order,
         e.g. OTP (mobile app push), OATH (authenticator code), SMS, EMAIL, PF (phone call).
@@ -73,12 +79,15 @@ function New-PCloudSession {
         # Self-hosted PAM: CyberArk Vault user against your PVWA
         New-PCloudSession -AuthMethod CyberArk -PvwaUrl pvwa.acme.local -UserName administrator
     .EXAMPLE
+        # Self-hosted PAM: an Active Directory user through the Vault's LDAP integration
+        New-PCloudSession -AuthMethod LDAP -PvwaUrl pvwa.acme.local -UserName jdoe
+    .EXAMPLE
         # Password from a credential, then auto-pick a mobile push
         New-PCloudSession -AuthMethod Interactive -Subdomain acme -Credential (Get-Credential jdoe@acme.com) -PreferredMechanism OTP
     #>
     [CmdletBinding()]
     param(
-        [ValidateSet('ServiceUser', 'OAuthApp', 'Interactive', 'AccessToken', 'CyberArk')]
+        [ValidateSet('ServiceUser', 'OAuthApp', 'Interactive', 'AccessToken', 'CyberArk', 'LDAP')]
         [string]$AuthMethod,
 
         [string]$IdentityUrl,
@@ -121,14 +130,15 @@ function New-PCloudSession {
     }
 
     $promptedCredential = $false
-    if ($AuthMethod -eq 'CyberArk') {
+    $vaultAuth = Test-PCloudVaultAuthMethod $AuthMethod
+    if ($vaultAuth) {
         # Self-hosted PAM: the PVWA address replaces the subdomain, and there is no Identity tenant.
-        if ($IdentityUrl) { throw '-IdentityUrl does not apply to -AuthMethod CyberArk (self-hosted PVWA).' }
+        if ($IdentityUrl) { throw ('-IdentityUrl does not apply to -AuthMethod {0} (self-hosted PVWA).' -f $AuthMethod) }
         if (-not $PCloudUrl -and $Subdomain -and $Subdomain -match '\.') { $PCloudUrl = $Subdomain }
         if (-not $PCloudUrl) {
-            if ($Subdomain) { throw '-AuthMethod CyberArk needs the PVWA address in -PCloudUrl (or -PvwaUrl), e.g. pvwa.acme.local.' }
+            if ($Subdomain) { throw ('-AuthMethod {0} needs the PVWA address in -PCloudUrl (or -PvwaUrl), e.g. pvwa.acme.local.' -f $AuthMethod) }
             $PCloudUrl = Read-Host 'PVWA address (e.g. pvwa.acme.local or https://pvwa.acme.local/PasswordVault)'
-            if (-not $PCloudUrl) { throw 'A PVWA address is required for -AuthMethod CyberArk.' }
+            if (-not $PCloudUrl) { throw ('A PVWA address is required for -AuthMethod {0}.' -f $AuthMethod) }
         }
         $PCloudUrl = $PCloudUrl.Trim().Trim('"')
         $Subdomain = $null
@@ -139,7 +149,7 @@ function New-PCloudSession {
     if ($Subdomain) { $Subdomain = ConvertTo-PCloudSubdomain $Subdomain }
     if (-not $PCloudUrl) {
         $PCloudUrl = 'https://{0}.privilegecloud.cyberark.cloud/PasswordVault' -f $Subdomain
-    } elseif (-not $Subdomain -and $AuthMethod -ne 'CyberArk') {
+    } elseif (-not $Subdomain -and -not $vaultAuth) {
         $Subdomain = ConvertTo-PCloudSubdomain $PCloudUrl
     }
     $PCloudUrl = $PCloudUrl.TrimEnd('/')
@@ -153,7 +163,7 @@ function New-PCloudSession {
         $IdentityUrl = $IdentityUrl.TrimEnd('/')
         if ($IdentityUrl -notmatch '^(?i)[a-z][a-z0-9+.-]*://') { $IdentityUrl = 'https://' + $IdentityUrl }
         Assert-PCloudHttpsUrl -Url $IdentityUrl -Name '-IdentityUrl'
-    } elseif ($AuthMethod -ne 'AccessToken' -and $AuthMethod -ne 'CyberArk') {
+    } elseif ($AuthMethod -ne 'AccessToken' -and -not $vaultAuth) {
         # Users normally know only the subdomain; https://<subdomain>.cyberark.cloud redirects to the Identity tenant.
         $IdentityUrl = Resolve-PCloudIdentityUrl -Subdomain $Subdomain -Proxy $Proxy -ProxyUseDefaultCredentials ([bool]$ProxyUseDefaultCredentials)
         Write-Verbose "Identity tenant: $IdentityUrl"
@@ -165,13 +175,15 @@ function New-PCloudSession {
         }
         'Interactive' {
         }
-        'CyberArk' {
+        { $_ -eq 'CyberArk' -or $_ -eq 'LDAP' } {
             if (-not $Credential) {
                 # Console prompts (no credential dialog); the password is masked and read as a SecureString.
                 $vaultUser = $UserName
-                while (-not $vaultUser) { $vaultUser = (Read-Host 'CyberArk Vault user name').Trim() }
+                $userPrompt = 'CyberArk Vault user name'
+                if ($AuthMethod -eq 'LDAP') { $userPrompt = 'LDAP (directory) user name' }
+                while (-not $vaultUser) { $vaultUser = (Read-Host $userPrompt).Trim() }
                 $vaultPassword = Read-Host ('Password for {0}' -f $vaultUser) -AsSecureString
-                if ($null -eq $vaultPassword -or $vaultPassword.Length -eq 0) { throw 'A password is required for -AuthMethod CyberArk.' }
+                if ($null -eq $vaultPassword -or $vaultPassword.Length -eq 0) { throw ('A password is required for -AuthMethod {0}.' -f $AuthMethod) }
                 $Credential = New-Object System.Management.Automation.PSCredential($vaultUser, $vaultPassword)
                 $promptedCredential = $true
                 $vaultPassword = $null
@@ -219,7 +231,7 @@ function New-PCloudSession {
         LastRenewed                = $null
         CanRefresh                 = ($AuthMethod -ne 'AccessToken')
         AccessToken                = $sessionToken
-        TokenType                  = $(if ($AuthMethod -eq 'CyberArk') { 'CyberArk' } else { 'Bearer' })
+        TokenType                  = $(if ($vaultAuth) { 'PVWA' } else { 'Bearer' })
         ExpiresAt                  = $null
         TimeoutSec                 = $TimeoutSec
         Proxy                      = $Proxy
@@ -312,7 +324,7 @@ function Remove-PCloudSession {
     $s = $script:PCloudSession
     if ($null -ne $s) {
         # Self-hosted PVWA tokens stay valid on the server until logged off, so end them there first.
-        if ($s.AuthMethod -eq 'CyberArk' -and $s.AccessToken) { Invoke-PCloudVaultLogoff }
+        if ((Test-PCloudVaultAuthMethod $s.AuthMethod) -and $s.AccessToken) { Invoke-PCloudVaultLogoff }
         foreach ($name in @('AccessToken', 'RefreshToken')) {
             if ($s.$name -is [System.Security.SecureString]) { $s.$name.Dispose() }
             $s.$name = $null
