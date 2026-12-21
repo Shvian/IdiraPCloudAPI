@@ -9,6 +9,8 @@
 #   Interactive  - Any Identity sign-in method (password, MFA push, OTP, SMS, email, phone, etc.)
 #                  POST {IdentityUrl}/Security/StartAuthentication, then /Security/AdvanceAuthentication
 #   AccessToken  - A token supplied by the caller (never renewed)
+#   CyberArk     - Self-hosted PAM: a CyberArk Vault user signs in to the PVWA
+#                  POST {PVWA}/PasswordVault/API/auth/CyberArk/Logon; header 'Authorization: <token>'
 #
 # Renewal: before every API call the token's expiry (from expires_in, or the JWT 'exp' claim) is
 # checked, and the token is renewed when it is within RefreshThresholdSec of expiring.
@@ -16,6 +18,8 @@
 #                          with the stored client secret (no user interaction).
 #   Interactive          - the Identity refresh token is used (POST /OAuth2/RefreshToken/...);
 #                          if Identity refuses it, the user is asked to sign in again.
+#   CyberArk             - PVWA tokens carry no expiry; the Vault ends them after inactivity. On a 401
+#                          the module logs on again with the stored credential (no user interaction).
 
 function Get-PCloudWebParams {
     # Common Invoke-RestMethod parameters (timeout and proxy) from the session.
@@ -56,7 +60,7 @@ function Set-PCloudSessionToken {
     $s = $script:PCloudSession
     if ($s.AccessToken -is [System.Security.SecureString]) { $s.AccessToken.Dispose() }
     $s.AccessToken = ConvertTo-PCloudSecureString $Token
-    $s.TokenType = 'Bearer'
+    if ($s.AuthMethod -ne 'CyberArk') { $s.TokenType = 'Bearer' }
     $exp = Get-PCloudJwtExpiry $Token
     if ($ExpiresIn -gt 0) {
         $byLifetime = (Get-Date).AddSeconds($ExpiresIn)
@@ -104,7 +108,94 @@ function Request-PCloudToken {
         return
     }
 
+    if ($s.AuthMethod -eq 'CyberArk') {
+        Request-PCloudVaultToken
+        return
+    }
+
     Request-PCloudClientCredentialsToken
+}
+
+function Get-PCloudAuthorizationValue {
+    # The Authorization header value for the current session: 'Bearer <token>' for Identity tokens,
+    # the bare token for a self-hosted PVWA (CyberArk) session.
+    $s = $script:PCloudSession
+    $plain = ConvertFrom-PCloudSecureString $s.AccessToken
+    if ($s.TokenType -eq 'CyberArk') { return $plain }
+    return ('Bearer ' + $plain)
+}
+
+function Request-PCloudVaultToken {
+    # Self-hosted PAM: CyberArk Vault authentication through the PVWA.
+    $s = $script:PCloudSession
+    $logonUri = '{0}/API/auth/CyberArk/Logon' -f $s.PCloudUrl.TrimEnd('/')
+    Assert-PCloudHttpsUrl -Url $logonUri -Name 'PVWA URL'
+
+    # concurrentSession lets this run alongside the user's other PVWA sessions (browser, other scripts).
+    $password = $s.Credential.GetNetworkCredential().Password
+    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject ([ordered]@{
+        username = $s.Credential.UserName; password = $password; concurrentSession = $true
+    }) -Compress))
+    $password = $null
+
+    $params = Get-PCloudWebParams
+    $params['Method'] = 'Post'
+    $params['Uri'] = $logonUri
+    $params['Body'] = $bodyBytes
+    $params['ContentType'] = 'application/json; charset=utf-8'
+    $params['Headers'] = @{ 'Accept' = 'application/json' }
+
+    try {
+        # 'sign-in' in the service name keeps the body and the returned token out of the -Verbose trace.
+        $response = Invoke-PCloudHttp -Params $params -Service 'CyberArk Vault sign-in'
+    } catch {
+        $detail = Get-PCloudErrorDetail -ErrorRecord $_
+        $msg = 'CyberArk Vault sign-in failed at {0}' -f $logonUri
+        if ($detail.StatusCode) { $msg += " | HTTP $($detail.StatusCode)" }
+        if ($detail.ErrorCode) { $msg += " | $($detail.ErrorCode)" }
+        if ($detail.ErrorMessage) { $msg += " | $($detail.ErrorMessage)" }
+        if ($detail.StatusCode -eq 403 -or $detail.StatusCode -eq 401) {
+            $msg += ' | Check the user name and password, that the user is a CyberArk (Vault) user and is not suspended, and that the PVWA allows CyberArk authentication.'
+        } elseif (-not $detail.StatusCode) {
+            $msg += ' | Check the PVWA address and that this machine trusts its certificate.'
+        }
+        throw $msg
+    } finally {
+        Clear-PCloudBytes $bodyBytes
+        $params = $null
+    }
+
+    # The PVWA returns the token as a JSON string; older versions wrap it as { CyberArkLogonResult: ... }.
+    $token = $null
+    if ($response -is [string]) { $token = $response.Trim().Trim('"') }
+    elseif ($null -ne $response -and ($response.PSObject.Properties.Name -contains 'CyberArkLogonResult')) { $token = [string]$response.CyberArkLogonResult }
+    $response = $null
+    if (-not $token) { throw "The PVWA returned no session token from $logonUri." }
+
+    # Logging on again (after a 401) replaces a token the Vault has already ended.
+    Set-PCloudSessionToken -Token $token
+    $token = $null
+    $s.ExpiresAt = $null
+}
+
+function Invoke-PCloudVaultLogoff {
+    # Best effort: ends the PVWA session token on the server (POST /API/Auth/Logoff). Never throws.
+    $s = $script:PCloudSession
+    if ($null -eq $s -or -not $s.AccessToken -or $s.AuthMethod -ne 'CyberArk') { return }
+    try {
+        Initialize-PCloudTls
+        $params = Get-PCloudWebParams
+        $params['Method'] = 'Post'
+        $params['Uri'] = '{0}/API/Auth/Logoff' -f $s.PCloudUrl.TrimEnd('/')
+        $params['TimeoutSec'] = 15
+        $params['Headers'] = @{ 'Authorization' = (Get-PCloudAuthorizationValue); 'Accept' = 'application/json' }
+        $null = Invoke-PCloudHttp -Params $params -Raw -Service 'CyberArk Vault sign-in'
+        Write-Verbose 'Logged off the PVWA session.'
+    } catch {
+        Write-Verbose ('PVWA logoff did not complete ({0}); the Vault ends the session after its inactivity timeout.' -f $_.Exception.Message)
+    } finally {
+        $params = $null
+    }
 }
 
 function Request-PCloudClientCredentialsToken {
@@ -165,8 +256,9 @@ function Update-PCloudTokenIfNeeded {
     if (-not $s.CanRefresh) { return }
     if (-not $s.AccessToken) { Request-PCloudToken; return }
     if ($null -eq $s.ExpiresAt) {
-        # Expiry unknown: interactive tokens are then renewed on 401; client-credential tokens are re-requested.
-        if ($s.AuthMethod -ne 'Interactive') { Request-PCloudToken }
+        # Expiry unknown: interactive and PVWA (CyberArk) tokens are then renewed on 401;
+        # client-credential tokens are re-requested.
+        if ($s.AuthMethod -ne 'Interactive' -and $s.AuthMethod -ne 'CyberArk') { Request-PCloudToken }
         return
     }
     $threshold = 120
