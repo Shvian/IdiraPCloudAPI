@@ -1,6 +1,6 @@
 @{
     RootModule        = 'IdiraPCloud.psm1'
-    ModuleVersion     = '2.13.0'
+    ModuleVersion     = '2.13.1'
     GUID              = '61b823f0-567b-4394-9182-a8d071b68d98'
     Author            = 'Ian'
     Description       = 'PowerShell 5.1 functions for Idira (formerly CyberArk) Privilege Cloud REST APIs: auth, accounts, safes, safe members, platforms, users/groups and monitoring. Also signs in to a self-hosted PVWA with CyberArk or LDAP authentication.'
