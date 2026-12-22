@@ -133,6 +133,8 @@ function Get-PCloudSafe {
     <#
     .SYNOPSIS
         Lists safes (all pages) or gets one safe by name.
+    .PARAMETER PageSize
+        Safes per request (default 100). Smaller pages keep each call well under gateway timeouts.
     .EXAMPLE
         Get-PCloudSafe -Search 'Linux'
     .EXAMPLE
@@ -144,7 +146,7 @@ function Get-PCloudSafe {
         [string]$SafeName,
         [Parameter(ParameterSetName = 'List')][string]$Search,
         [Parameter(ParameterSetName = 'List')][string]$Sort,
-        [Parameter(ParameterSetName = 'List')][ValidateRange(1, 1000)][int]$PageSize = 1000,
+        [Parameter(ParameterSetName = 'List')][ValidateRange(1, 1000)][int]$PageSize = 100,
         [switch]$IncludeAccounts,
         [Parameter(ParameterSetName = 'List')][switch]$ExtendedDetails
     )
