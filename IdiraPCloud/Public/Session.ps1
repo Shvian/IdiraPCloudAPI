@@ -351,8 +351,8 @@ function Invoke-PCloudApi {
           2 (default)  https://<subdomain>.privilegecloud.cyberark.cloud/PasswordVault/API/<Path>
                        ('API/' is added if missing; 'WebServices/...' paths reach Gen 1)
           3            https://<subdomain>.privilegecloud.cyberark.cloud/api/<Path>
-        With -All, responses shaped { value: [...], nextLink: '...' } are followed page by page and the
-        items are returned. Other response shapes are returned as they come.
+        With -All, responses shaped { value: [...], nextLink: '...' } are read page by page (limit/offset,
+        with the offset moved forward by the items already returned) and the items are returned. Other response shapes are returned as they come.
     .EXAMPLE
         Invoke-PCloudApi -Method Get -Path 'Accounts' -Query @{ search = 'admin'; limit = 100 } -All
     .EXAMPLE
@@ -399,12 +399,40 @@ function Invoke-PCloudApi {
     if (-not $All -or $null -eq $result) { return $result }
     if (-not ($result.PSObject.Properties.Name -contains 'value')) { return $result }
 
+    # Paging. The next request is built here from the original path and query with an offset that moves
+    # forward by the items already returned. The server's nextLink is only used as a "there is more" signal:
+    # some endpoints (Safes among them) return a nextLink that repeats offset=0 or is missing its '?', and
+    # following it as-is re-reads the first page forever.
+    $baseUri = Resolve-PCloudUri -Path $target
+    $pageQuery = @{}
+    if ($Query) { foreach ($k in $Query.Keys) { $pageQuery[$k] = $Query[$k] } }
+    $offset = 0
+    if ($pageQuery.ContainsKey('offset') -and $null -ne $pageQuery['offset']) { $offset = [int]$pageQuery['offset'] }
+    $lastFirst = $null
     while ($true) {
-        foreach ($item in @($result.value)) { $item }
+        $items = @($result.value)
+        if ($items.Count -eq 0) { break }
+        # Stop rather than loop if the server ignores the offset and sends the same page again.
+        $first = $items[0] | ConvertTo-Json -Depth 4 -Compress
+        if ($null -ne $lastFirst -and $first -eq $lastFirst) {
+            throw ("Paging stopped: {0} returned the same page again at offset {1}." -f (Hide-PCloudUriSecret $baseUri), $offset)
+        }
+        $lastFirst = $first
+        foreach ($item in $items) { $item }
+        $offset += $items.Count
+
+        $names = $result.PSObject.Properties.Name
         $next = $null
-        if ($result.PSObject.Properties.Name -contains 'nextLink') { $next = $result.nextLink }
-        if (-not $next) { break }
-        $result = Invoke-PCloudRequestCore -Method 'Get' -Uri (Resolve-PCloudUri -Path $next)
-        if ($null -eq $result) { break }
+        if ($names -contains 'nextLink') { $next = [string]$result.nextLink }
+        $total = -1
+        if ($names -contains 'count' -and $null -ne $result.count) { $total = [int]$result.count }
+        elseif ($names -contains 'Total' -and $null -ne $result.Total) { $total = [int]$result.Total }
+        if ($total -ge 0 -and $offset -ge $total) { break }
+        if (-not $next -and $total -lt 0) { break }
+
+        $pageQuery['offset'] = $offset
+        if (-not $pageQuery.ContainsKey('limit') -or $null -eq $pageQuery['limit']) { $pageQuery['limit'] = $items.Count }
+        $result = Invoke-PCloudRequestCore -Method 'Get' -Uri ($baseUri + (ConvertTo-PCloudQueryString -Query $pageQuery))
+        if ($null -eq $result -or -not ($result.PSObject.Properties.Name -contains 'value')) { break }
     }
 }

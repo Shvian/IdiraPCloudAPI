@@ -662,7 +662,7 @@ function Invoke-PCloudRequestCore {
 }
 
 function Resolve-PCloudUri {
-    # Accepts 'Accounts', 'API/Accounts', '/API/Accounts' or a nextLink like 'api/Accounts?offset=50'.
+    # Accepts 'Accounts', 'API/Accounts', '/API/Accounts', '/PasswordVault/API/Accounts' or a nextLink like 'api/Accounts?offset=50'.
     param([Parameter(Mandatory = $true)][string]$Path)
     if ($Path -match '^(?i)[a-z][a-z0-9+.-]*://') {
         # Absolute URLs (e.g. a nextLink) must point at the same Privilege Cloud host over HTTPS,
@@ -675,6 +675,8 @@ function Resolve-PCloudUri {
         return $Path
     }
     $p = $Path.TrimStart('/')
+    # A server-relative link such as '/PasswordVault/api/Safes?...' already carries the base path.
+    if ($p -match '^(?i)passwordvault/') { $p = $p.Substring(14) }
     if ($p -notmatch '^(?i)(api|webservices)/') { $p = 'API/' + $p }
     return $script:PCloudSession.PCloudUrl.TrimEnd('/') + '/' + $p
 }

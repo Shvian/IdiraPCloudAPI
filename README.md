@@ -249,7 +249,7 @@ Invoke-PCloudApi -Method Get -Path 'Accounts' -Query @{ search = 'admin'; limit 
 Invoke-PCloudApi -Method Get -Path 'Platforms/Groups'
 ```
 
-With `-All`, any response shaped `{ value: [...], nextLink: "..." }` is followed page by page and the items are streamed out. Accounts, safes, safe members and groups use this format.
+With `-All`, any response shaped `{ value: [...], nextLink: "..." }` is read page by page and the items are streamed out. Accounts, safes, safe members and groups use this format. Each next page is requested as `<path>?limit=<n>&offset=<items so far>` from your original query, and paging stops when `count` is reached, or when there is no `nextLink` and no `count`. The server's `nextLink` is only taken as a sign that more pages exist, because some endpoints (Safes among them) return one that repeats `offset=0`. If a server ever sends the same page twice, `-All` stops with an error instead of looping.
 
 ## Main menu (`Start-IdiraPCloud.ps1`)
 
